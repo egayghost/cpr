@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""cpr — interactive copy utility with a compact progress bar, powered by rsync."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+
+VERSION = "1.3.0"
+FAT32_MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024 - 1  # 4,294,967,295 bytes (4 GiB - 1)
+FAT_INVALID_CHARS_RE = re.compile(r'[\\:*?"<>|]')
+
+PROGRESS_RE = re.compile(
+    r"^\s*([\d.,]+\s*[KMGTP]?i?B?)\s+(\d+)%\s+([\d.,]+\s*[KMGTP]?i?B/s)\s+(\S+)(?:.*xfr#(\d+))?",
+    re.IGNORECASE,
+)
+RAW_PROGRESS_NOISE_RE = re.compile(
+    r"^(?:sending incremental file list|sent \S+ bytes\b|total size is \S+|speedup is \S+|.*\(xfr#\d+)",
+    re.IGNORECASE,
+)
+ERROR_LINE_RE = re.compile(
+    r"(^rsync:\s|\brsync error\b|\berror\b|\bfailed\b|\bpermission denied\b|\bno such file\b)",
+    re.IGNORECASE,
+)
+
+
+def use_color(stream=sys.stderr) -> bool:
+    """Determine whether ANSI color codes should be emitted."""
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return False
+    isatty = getattr(stream, "isatty", None)
+    return bool(isatty and isatty())
+
+
+def colorize(text: str, code: str, enabled: bool) -> str:
+    if not enabled or not text:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _read_single_key(fd: int) -> str:
+    """Read one keystroke from a raw TTY file descriptor."""
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = os.read(fd, 1)
+        if not ch:
+            raise EOFError
+        if ch == b"\x03":  # Ctrl+C
+            raise KeyboardInterrupt
+        if ch == b"\x04":  # Ctrl+D
+            raise EOFError
+        return ch.decode(errors="replace")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+def ask_overwrite(path):
+    colors_enabled = use_color(sys.stdin) and use_color(sys.stderr)
+    cpr_prefix = colorize("cpr:", "1;33", colors_enabled)
+    target_path = colorize(f"'{path}'", "1;97", colors_enabled)
+    prompt_question = colorize("overwrite", "33", colors_enabled)
+    key_yes = colorize("[y]es", "1;32", colors_enabled)
+    key_no = colorize("[n]o", "1;31", colors_enabled)
+    key_all = colorize("[a]ll", "1;36", colors_enabled)
+    key_skip = colorize("[s]kip all", "1;33", colors_enabled)
+    prompt = (
+        f"\n{cpr_prefix} {prompt_question} {target_path}? "
+        f"{key_yes} / {key_no} / {key_all} / {key_skip}: "
+    )
+
+    stdin_is_tty = bool(getattr(sys.stdin, "isatty", None) and sys.stdin.isatty())
+    fd = sys.stdin.fileno() if stdin_is_tty else None
+
+    key_map = {
+        "y": "yes",
+        "n": "no",
+        "a": "all",
+        "s": "skip",
+    }
+
+    while True:
+        try:
+            if stdin_is_tty and fd is not None:
+                sys.stderr.write(prompt)
+                sys.stderr.flush()
+                answer = _read_single_key(fd).strip().lower()
+                if answer in key_map:
+                    sys.stderr.write(answer + "\n")
+                    sys.stderr.flush()
+                    return key_map[answer]
+                if answer == "":
+                    sys.stderr.write("n\n")
+                    sys.stderr.flush()
+                    return "no"
+                # Ignore unrecognized keys and re-prompt cleanly
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+            else:
+                answer = input(prompt).strip().lower()
+                if answer in ("y", "yes"):
+                    return "yes"
+                if answer in ("n", "no", ""):
+                    return "no"
+                if answer in ("a", "all"):
+                    return "all"
+                if answer in ("s", "skip", "none"):
+                    return "skip"
+        except (EOFError, KeyboardInterrupt):
+            cancelled_msg = colorize("cancelled.", "33", colors_enabled)
+            print(f"\n{cpr_prefix} {cancelled_msg}", file=sys.stderr)
+            raise SystemExit(130)
+
+
+def collect_entries(source, trailing_slash):
+    """Return an rsync source-root and relative file list."""
+    source = os.path.abspath(source)
+    if os.path.isdir(source) and not os.path.islink(source):
+        if trailing_slash:
+            root, walk_root, top = source, source, ""
+        else:
+            root = os.path.dirname(source)
+            walk_root = source
+            top = os.path.basename(source)
+
+        entries = []
+        for current, dirs, files in os.walk(walk_root, followlinks=False):
+            rel_dir = os.path.relpath(current, root)
+            if rel_dir != ".":
+                entries.append(rel_dir.replace(os.sep, "/").rstrip("/") + "/")
+
+            real_dirs = []
+            for dirname in dirs:
+                full = os.path.join(current, dirname)
+                if os.path.islink(full):
+                    entries.append(os.path.relpath(full, root).replace(os.sep, "/"))
+                else:
+                    real_dirs.append(dirname)
+            dirs[:] = real_dirs
+
+            for filename in files:
+                full = os.path.join(current, filename)
+                entries.append(os.path.relpath(full, root).replace(os.sep, "/"))
+
+        if top:
+            entries.insert(0, top.replace(os.sep, "/").rstrip("/") + "/")
+        return root, entries
+
+    return os.path.dirname(source), [os.path.basename(source)]
+
+
+def check_fs_limitation(src_path: str, rel: str, fstype: str, colors_enabled: bool):
+    """Return a skip reason string if copying rel to fstype would hit a known limit."""
+    fs = (fstype or "").lower()
+    if fs not in ("vfat", "fat", "msdos", "exfat"):
+        return None
+
+    parts = [p for p in rel.rstrip("/").split("/") if p]
+    if any(FAT_INVALID_CHARS_RE.search(part) for part in parts):
+        return f"unsupported FAT/exFAT character(s) in '{rel}'"
+
+    if not rel.endswith("/") and not os.path.islink(src_path) and os.path.isfile(src_path):
+        try:
+            size = os.path.getsize(src_path)
+        except OSError:
+            size = 0
+        if fs in ("vfat", "fat", "msdos") and size > FAT32_MAX_FILE_BYTES:
+            return f"exceeds FAT32 4 GiB file size limit ({size} bytes)"
+
+    return None
+
+
+def render_progress(line, width=28, colors_enabled=False):
+    match = PROGRESS_RE.match(line)
+    if not match:
+        return False, None
+
+    _amount, percent_text, speed, eta, xfr_text = match.groups()
+    percent = max(0, min(100, int(percent_text)))
+    xfr = int(xfr_text) if xfr_text is not None else None
+    filled = round(width * percent / 100)
+    empty = max(0, width - filled)
+
+    # Cyan completed bar, gray remaining bar, green %, white speed, clear ETA
+    completed_bar = colorize("━" * filled, "36", colors_enabled)
+    remaining_bar = colorize("─" * empty, "90", colors_enabled)
+    pct_str = colorize(f"{percent:3d}%", "32", colors_enabled)
+    speed_str = colorize(f"{speed.strip():>10}", "97", colors_enabled)
+    eta_label = colorize("ETA", "33", colors_enabled)
+    eta_val = colorize(eta, "1;96", colors_enabled)
+
+    output = f"\rcpr  [{completed_bar}{remaining_bar}] {pct_str}  {speed_str}  {eta_label} {eta_val}"
+    sys.stderr.write(output)
+    sys.stderr.flush()
+    return True, xfr
+
+
+def _is_error_line(line: str) -> bool:
+    return bool(ERROR_LINE_RE.search(line))
+
+
+def _is_raw_rsync_noise(line: str) -> bool:
+    return bool(RAW_PROGRESS_NOISE_RE.match(line))
+
+
+def run_rsync(cmd, quiet=False, dry_run=False):
+    """Run rsync and convert its carriage-return progress into a clean bar."""
+    colors_enabled = use_color(sys.stderr)
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+    except OSError as exc:
+        print(f"cpr: cannot start rsync: {exc}", file=sys.stderr)
+        return 127
+
+    pending = b""
+    last_xfr = None
+    saw_progress = False
+    output_error = False
+
+    def handle_line(raw_line: str):
+        nonlocal last_xfr, saw_progress, output_error
+        line = raw_line.strip()
+        if not line:
+            return
+
+        matched, xfr = render_progress(line, colors_enabled=colors_enabled) if not quiet else (False, None)
+        if matched:
+            saw_progress = True
+            if xfr is not None:
+                last_xfr = xfr
+            return
+
+        if _is_error_line(line):
+            output_error = True
+            prefix = "\ncpr: " if saw_progress else "cpr: "
+            saw_progress = False
+            sys.stderr.write(prefix + line + "\n")
+            sys.stderr.flush()
+            return
+
+        if _is_raw_rsync_noise(line):
+            return
+
+        if not quiet and (dry_run or saw_progress):
+            prefix = "\ncpr: " if saw_progress else "cpr: "
+            saw_progress = False
+            sys.stderr.write(prefix + line + "\n")
+            sys.stderr.flush()
+
+    while True:
+        chunk = process.stdout.read(4096)
+        if not chunk:
+            break
+        pending += chunk
+        while b"\r" in pending or b"\n" in pending:
+            positions = [p for p in (pending.find(b"\r"), pending.find(b"\n")) if p >= 0]
+            pos = min(positions)
+            raw, pending = pending[:pos], pending[pos + 1:]
+            handle_line(raw.decode(errors="replace"))
+
+    if pending.strip():
+        handle_line(pending.decode(errors="replace"))
+
+    return_code = process.wait()
+    if saw_progress:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+    if output_error and return_code == 0:
+        return 1
+    return return_code
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="cpr",
+        description="Smart copy with an interactive overwrite prompt and modern progress bar.",
+        epilog=(
+            "Examples:\n"
+            "  cpr ~/Music /mnt/raid/\n"
+            "  cpr -f ~/Pictures/ /run/media/user/USB/Pictures/\n"
+            "  cpr --dry-run ~/Documents /mnt/raid/\n\n"
+            "A directory source ending in / copies its contents; without /, the\n"
+            "directory itself is copied into the destination."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-i", "--interactive", action="store_true",
+                        help="ask before replacing existing files (default behavior)")
+    parser.add_argument("-f", "--force", action="store_true",
+                        help="overwrite existing files without asking")
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="preview changes without copying")
+    parser.add_argument("--skip-existing", action="store_true",
+                        help="never replace files already at the destination")
+    parser.add_argument("--checksum", action="store_true",
+                        help="compare file contents instead of size and modification time")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="suppress the progress bar")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("paths", nargs="+", help="one or more sources followed by destination")
+    args = parser.parse_args()
+
+    if len(args.paths) < 2:
+        parser.error("provide at least one source and a destination")
+    if args.force and args.skip_existing:
+        parser.error("--force and --skip-existing cannot be used together")
+    if shutil.which("rsync") is None:
+        print("cpr: rsync is not installed. Install it with: sudo apt install rsync", file=sys.stderr)
+        return 127
+
+    sources, dest = args.paths[:-1], args.paths[-1]
+    if len(sources) > 1 and os.path.exists(dest) and not os.path.isdir(dest):
+        print("cpr: with multiple sources, destination must be a directory", file=sys.stderr)
+        return 2
+    if len(sources) > 1 and not os.path.exists(dest):
+        os.makedirs(dest, exist_ok=True)
+    elif not os.path.exists(dest):
+        if len(sources) > 1:
+            os.makedirs(dest, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+
+    dest_probe = dest if os.path.isdir(dest) else (os.path.dirname(os.path.abspath(dest)) or ".")
+    try:
+        result = subprocess.run(
+            ["findmnt", "-T", dest_probe, "-n", "-o", "FSTYPE"],
+            check=False, text=True, capture_output=True
+        )
+        fstype = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+    except FileNotFoundError:
+        fstype = ""
+
+    base_opts = ["-rlt", "--human-readable", "--partial", "--protect-args", "--info=progress2"]
+    if args.dry_run:
+        base_opts.extend(["--dry-run", "--itemize-changes"])
+    if args.checksum:
+        base_opts.append("--checksum")
+    if args.skip_existing:
+        base_opts.append("--ignore-existing")
+    if fstype in ("vfat", "fat", "msdos", "exfat"):
+        base_opts.extend(["--modify-window=2", "--no-perms", "--no-owner", "--no-group", "--copy-links"])
+    else:
+        base_opts.extend(["--perms", "--no-owner", "--no-group"])
+
+    print(f"cpr {VERSION}: destination filesystem: {fstype or 'unknown'}")
+    if args.dry_run:
+        print("cpr: dry run — no files will be changed")
+
+    colors_enabled = use_color(sys.stderr)
+    status = 0
+    # Automatically prompt to overwrite by default unless -f/--force, --skip-existing, or -n/--dry-run is used.
+    overwrite_all = bool(args.force)
+    skip_all = False
+
+    for source in sources:
+        if not os.path.lexists(source):
+            print(f"cpr: source not found: {source}", file=sys.stderr)
+            status = 1
+            continue
+
+        root, entries = collect_entries(source, source.endswith(os.sep))
+        if not entries:
+            print(f"cpr: nothing to copy: {source}")
+            continue
+
+        selected = []
+        for rel in entries:
+            src_full = os.path.join(root, rel.rstrip("/"))
+            skip_reason = check_fs_limitation(src_full, rel, fstype, colors_enabled)
+            if skip_reason:
+                warn = colorize("skipping:", "33", colors_enabled)
+                print(f"cpr: {warn} '{rel}' ({skip_reason})", file=sys.stderr)
+                continue
+
+            target = os.path.join(dest, rel.rstrip("/"))
+            is_dir = rel.endswith("/")
+            if os.path.lexists(target) and not is_dir:
+                if args.skip_existing or skip_all:
+                    continue
+                if not overwrite_all and not args.dry_run:
+                    choice = ask_overwrite(target)
+                    if choice == "no":
+                        continue
+                    if choice == "skip":
+                        skip_all = True
+                        continue
+                    if choice == "all":
+                        overwrite_all = True
+            selected.append(rel)
+
+        if not selected:
+            print(f"cpr: skipped all existing items from {source}")
+            continue
+
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="cpr-files-", delete=False) as tmp:
+                temp_path = tmp.name
+                for rel in selected:
+                    tmp.write(os.fsencode(rel) + b"\0")
+
+            command = [
+                "rsync", *base_opts, "--from0", f"--files-from={temp_path}",
+                "--", root + os.sep, dest
+            ]
+            rc = run_rsync(command, quiet=args.quiet, dry_run=args.dry_run)
+            if rc:
+                print(f"cpr: rsync failed for {source} (exit {rc})", file=sys.stderr)
+                status = rc
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    if status:
+        print("cpr: finished with errors. Fix the reported issue(s), then retry.", file=sys.stderr)
+    else:
+        print("cpr: copy completed successfully")
+    return status
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\ncpr: interrupted. Partial files are retained where possible.", file=sys.stderr)
+        raise SystemExit(130)
