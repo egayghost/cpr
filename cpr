@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """cpr — interactive copy utility with a compact progress bar, powered by rsync."""
 import argparse
+import fnmatch
 import os
 import re
 import shutil
@@ -8,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import tty
 
-VERSION = "v1"
+VERSION = "v2"
 FAT32_MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024 - 1  # 4,294,967,295 bytes (4 GiB - 1)
 FAT_INVALID_CHARS_RE = re.compile(r'[\\:*?"<>|]')
 
@@ -19,9 +21,21 @@ PROGRESS_RE = re.compile(
     re.IGNORECASE,
 )
 RAW_PROGRESS_NOISE_RE = re.compile(
-    r"^(?:sending incremental file list|sent \S+ bytes\b|total size is \S+|speedup is \S+|.*\(xfr#\d+)",
+    r"^(?:sending incremental file list|sent \S+ bytes\b|total size is \S+|speedup is \S+|.*\(xfr#\d+|"
+    r"number of files:|number of created files:|number of deleted files:|number of regular files transferred:|"
+    r"total file size:|total bytes sent:|total transferred file size:|literal data:|matched data:|"
+    r"file list size:|file list generation time:|file list transfer time:)",
     re.IGNORECASE,
 )
+SENT_BYTES_RE = re.compile(r"sent\s+([\d.,]+)\s*([KMGTP])?i?b?\s+bytes", re.IGNORECASE)
+UNIT_MULTIPLIERS = {
+    "": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+    "P": 1024**5,
+}
 ERROR_LINE_RE = re.compile(
     r"(^rsync:\s|\brsync error\b|\berror\b|\bfailed\b|\bpermission denied\b|\bno such file\b)",
     re.IGNORECASE,
@@ -42,6 +56,28 @@ def colorize(text: str, code: str, enabled: bool) -> str:
     if not enabled or not text:
         return text
     return f"\033[{code}m{text}\033[0m"
+
+
+def format_bytes(num_bytes: float) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    val = float(num_bytes)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TiB"
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 1.0:
+        return f"{int(seconds * 1000)} ms"
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    mins, secs = divmod(int(seconds), 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m {secs}s"
 
 
 def _read_single_key(fd: int) -> str:
@@ -99,7 +135,6 @@ def ask_overwrite(path):
                     sys.stderr.write("n\n")
                     sys.stderr.flush()
                     return "no"
-                # Ignore unrecognized keys and re-prompt cleanly
                 sys.stderr.write("\n")
                 sys.stderr.flush()
             else:
@@ -118,8 +153,25 @@ def ask_overwrite(path):
             raise SystemExit(130)
 
 
-def collect_entries(source, trailing_slash):
+def is_excluded(rel: str, excludes: list[str]) -> bool:
+    """Return True if a relative entry matches any --exclude pattern."""
+    if not excludes:
+        return False
+    clean = rel.rstrip("/")
+    parts = [p for p in clean.split("/") if p]
+    base = parts[-1] if parts else clean
+    for pat in excludes:
+        pat_clean = pat.rstrip("/")
+        if fnmatch.fnmatchcase(clean, pat_clean) or fnmatch.fnmatchcase(base, pat_clean):
+            return True
+        if any(fnmatch.fnmatchcase(part, pat_clean) for part in parts):
+            return True
+    return False
+
+
+def collect_entries(source, trailing_slash, excludes=None):
     """Return an rsync source-root and relative file list."""
+    excludes = excludes or []
     source = os.path.abspath(source)
     if os.path.isdir(source) and not os.path.islink(source):
         if trailing_slash:
@@ -133,29 +185,41 @@ def collect_entries(source, trailing_slash):
         for current, dirs, files in os.walk(walk_root, followlinks=False):
             rel_dir = os.path.relpath(current, root)
             if rel_dir != ".":
-                entries.append(rel_dir.replace(os.sep, "/").rstrip("/") + "/")
+                dir_entry = rel_dir.replace(os.sep, "/").rstrip("/") + "/"
+                if not is_excluded(dir_entry, excludes):
+                    entries.append(dir_entry)
 
             real_dirs = []
             for dirname in dirs:
                 full = os.path.join(current, dirname)
+                rel_child = os.path.relpath(full, root).replace(os.sep, "/")
+                if is_excluded(rel_child + "/", excludes):
+                    continue
                 if os.path.islink(full):
-                    entries.append(os.path.relpath(full, root).replace(os.sep, "/"))
+                    entries.append(rel_child)
                 else:
                     real_dirs.append(dirname)
             dirs[:] = real_dirs
 
             for filename in files:
                 full = os.path.join(current, filename)
-                entries.append(os.path.relpath(full, root).replace(os.sep, "/"))
+                rel_file = os.path.relpath(full, root).replace(os.sep, "/")
+                if not is_excluded(rel_file, excludes):
+                    entries.append(rel_file)
 
         if top:
-            entries.insert(0, top.replace(os.sep, "/").rstrip("/") + "/")
+            top_entry = top.replace(os.sep, "/").rstrip("/") + "/"
+            if not is_excluded(top_entry, excludes):
+                entries.insert(0, top_entry)
         return root, entries
 
-    return os.path.dirname(source), [os.path.basename(source)]
+    rel_single = os.path.basename(source)
+    if is_excluded(rel_single, excludes):
+        return os.path.dirname(source), []
+    return os.path.dirname(source), [rel_single]
 
 
-def check_fs_limitation(src_path: str, rel: str, fstype: str, colors_enabled: bool):
+def check_fs_limitation(src_path: str, rel: str, fstype: str):
     """Return a skip reason string if copying rel to fstype would hit a known limit."""
     fs = (fstype or "").lower()
     if fs not in ("vfat", "fat", "msdos", "exfat"):
@@ -187,7 +251,6 @@ def render_progress(line, width=28, colors_enabled=False):
     filled = round(width * percent / 100)
     empty = max(0, width - filled)
 
-    # Cyan completed bar, gray remaining bar, green %, white speed, clear ETA
     completed_bar = colorize("━" * filled, "36", colors_enabled)
     remaining_bar = colorize("─" * empty, "90", colors_enabled)
     pct_str = colorize(f"{percent:3d}%", "32", colors_enabled)
@@ -210,7 +273,7 @@ def _is_raw_rsync_noise(line: str) -> bool:
 
 
 def run_rsync(cmd, quiet=False, dry_run=False):
-    """Run rsync and convert its carriage-return progress into a clean bar."""
+    """Run rsync, render progress bar, and return (return_code, sent_bytes)."""
     colors_enabled = use_color(sys.stderr)
     try:
         process = subprocess.Popen(
@@ -221,24 +284,31 @@ def run_rsync(cmd, quiet=False, dry_run=False):
         )
     except OSError as exc:
         print(f"cpr: cannot start rsync: {exc}", file=sys.stderr)
-        return 127
+        return 127, 0
 
     pending = b""
-    last_xfr = None
     saw_progress = False
     output_error = False
+    sent_bytes = 0
 
     def handle_line(raw_line: str):
-        nonlocal last_xfr, saw_progress, output_error
+        nonlocal saw_progress, output_error, sent_bytes
         line = raw_line.strip()
         if not line:
             return
 
-        matched, xfr = render_progress(line, colors_enabled=colors_enabled) if not quiet else (False, None)
+        sent_match = SENT_BYTES_RE.search(line)
+        if sent_match:
+            try:
+                raw_num = float(sent_match.group(1).replace(",", ""))
+                mult = UNIT_MULTIPLIERS.get((sent_match.group(2) or "").upper(), 1)
+                sent_bytes += int(raw_num * mult)
+            except ValueError:
+                pass
+
+        matched, _xfr = render_progress(line, colors_enabled=colors_enabled) if not quiet else (False, None)
         if matched:
             saw_progress = True
-            if xfr is not None:
-                last_xfr = xfr
             return
 
         if _is_error_line(line):
@@ -277,8 +347,8 @@ def run_rsync(cmd, quiet=False, dry_run=False):
         sys.stderr.write("\n")
         sys.stderr.flush()
     if output_error and return_code == 0:
-        return 1
-    return return_code
+        return 1, sent_bytes
+    return return_code, sent_bytes
 
 
 def main():
@@ -288,7 +358,8 @@ def main():
         epilog=(
             "Examples:\n"
             "  cpr ~/Music /mnt/raid/\n"
-            "  cpr -f ~/Pictures/ /run/media/user/USB/Pictures/\n"
+            "  cpr -f -x '*.tmp' -x '__pycache__' ~/Proj /mnt/raid/\n"
+            "  cpr --resume --limit 10240 --verify ~/Backup /run/media/user/USB/\n"
             "  cpr --dry-run ~/Documents /mnt/raid/\n\n"
             "A directory source ending in / copies its contents; without /, the\n"
             "directory itself is copied into the destination."
@@ -301,10 +372,16 @@ def main():
                         help="overwrite existing files without asking")
     parser.add_argument("-n", "--dry-run", action="store_true",
                         help="preview changes without copying")
+    parser.add_argument("-x", "--exclude", action="append", default=[], metavar="PATTERN",
+                        help="exclude files or directories matching PATTERN (repeatable)")
+    parser.add_argument("-l", "--limit", type=int, default=None, metavar="KBPS",
+                        help="limit transfer bandwidth in KB/s")
+    parser.add_argument("--resume", action="store_true",
+                        help="keep partial files and resume interrupted transfers")
+    parser.add_argument("--verify", "--checksum", dest="verify", action="store_true",
+                        help="verify file contents via checksum instead of size and mtime")
     parser.add_argument("--skip-existing", action="store_true",
                         help="never replace files already at the destination")
-    parser.add_argument("--checksum", action="store_true",
-                        help="compare file contents instead of size and modification time")
     parser.add_argument("-q", "--quiet", action="store_true",
                         help="suppress the progress bar")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
@@ -315,6 +392,8 @@ def main():
         parser.error("provide at least one source and a destination")
     if args.force and args.skip_existing:
         parser.error("--force and --skip-existing cannot be used together")
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit must be a positive integer (KB/s)")
     if shutil.which("rsync") is None:
         print("cpr: rsync is not installed. Install it with: sudo apt install rsync", file=sys.stderr)
         return 127
@@ -323,9 +402,7 @@ def main():
     if len(sources) > 1 and os.path.exists(dest) and not os.path.isdir(dest):
         print("cpr: with multiple sources, destination must be a directory", file=sys.stderr)
         return 2
-    if len(sources) > 1 and not os.path.exists(dest):
-        os.makedirs(dest, exist_ok=True)
-    elif not os.path.exists(dest):
+    if not os.path.exists(dest):
         if len(sources) > 1:
             os.makedirs(dest, exist_ok=True)
         else:
@@ -341,13 +418,18 @@ def main():
     except FileNotFoundError:
         fstype = ""
 
-    base_opts = ["-rlt", "--human-readable", "--partial", "--protect-args", "--info=progress2"]
+    base_opts = ["-rlt", "--human-readable", "--partial", "--protect-args", "--info=progress2", "--stats"]
+    if args.resume:
+        if "--partial" not in base_opts:
+            base_opts.append("--partial")
     if args.dry_run:
         base_opts.extend(["--dry-run", "--itemize-changes"])
-    if args.checksum:
+    if args.verify:
         base_opts.append("--checksum")
     if args.skip_existing:
         base_opts.append("--ignore-existing")
+    if args.limit is not None:
+        base_opts.append(f"--bwlimit={args.limit}")
     if fstype in ("vfat", "fat", "msdos", "exfat"):
         base_opts.extend(["--modify-window=2", "--no-perms", "--no-owner", "--no-group", "--copy-links"])
     else:
@@ -359,9 +441,11 @@ def main():
 
     colors_enabled = use_color(sys.stderr)
     status = 0
-    # Automatically prompt to overwrite by default unless -f/--force, --skip-existing, or -n/--dry-run is used.
     overwrite_all = bool(args.force)
     skip_all = False
+    total_selected = 0
+    total_bytes = 0
+    start_time = time.monotonic()
 
     for source in sources:
         if not os.path.lexists(source):
@@ -369,7 +453,7 @@ def main():
             status = 1
             continue
 
-        root, entries = collect_entries(source, source.endswith(os.sep))
+        root, entries = collect_entries(source, source.endswith(os.sep), excludes=args.exclude)
         if not entries:
             print(f"cpr: nothing to copy: {source}")
             continue
@@ -377,7 +461,7 @@ def main():
         selected = []
         for rel in entries:
             src_full = os.path.join(root, rel.rstrip("/"))
-            skip_reason = check_fs_limitation(src_full, rel, fstype, colors_enabled)
+            skip_reason = check_fs_limitation(src_full, rel, fstype)
             if skip_reason:
                 warn = colorize("skipping:", "33", colors_enabled)
                 print(f"cpr: {warn} '{rel}' ({skip_reason})", file=sys.stderr)
@@ -388,6 +472,32 @@ def main():
             if os.path.lexists(target) and not is_dir:
                 if args.skip_existing or skip_all:
                     continue
+                if (
+                    not os.path.islink(src_full)
+                    and not os.path.islink(target)
+                    and os.path.isfile(src_full)
+                    and os.path.isfile(target)
+                ):
+                    try:
+                        if os.path.getsize(target) < os.path.getsize(src_full):
+                            selected.append(rel)
+                            continue
+                    except OSError:
+                        pass
+                        pass
+                if (
+                    args.resume
+                    and not os.path.islink(src_full)
+                    and not os.path.islink(target)
+                    and os.path.isfile(src_full)
+                    and os.path.isfile(target)
+                ):
+                    try:
+                        if os.path.getsize(target) < os.path.getsize(src_full):
+                            selected.append(rel)
+                            continue
+                    except OSError:
+                        pass
                 if not overwrite_all and not args.dry_run:
                     choice = ask_overwrite(target)
                     if choice == "no":
@@ -403,6 +513,7 @@ def main():
             print(f"cpr: skipped all existing items from {source}")
             continue
 
+        total_selected += len(selected)
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(prefix="cpr-files-", delete=False) as tmp:
@@ -414,13 +525,33 @@ def main():
                 "rsync", *base_opts, "--from0", f"--files-from={temp_path}",
                 "--", root + os.sep, dest
             ]
-            rc = run_rsync(command, quiet=args.quiet, dry_run=args.dry_run)
+            rc, sent_bytes = run_rsync(command, quiet=args.quiet, dry_run=args.dry_run)
+            if sent_bytes == 0 and rc == 0 and not args.dry_run:
+                for rel in selected:
+                    dst_item = os.path.join(dest, rel.rstrip("/"))
+                    src_item = os.path.join(root, rel.rstrip("/"))
+                    probe = dst_item if os.path.isfile(dst_item) else src_item
+                    if os.path.isfile(probe) and not os.path.islink(probe):
+                        try:
+                            sent_bytes += os.path.getsize(probe)
+                        except OSError:
+                            pass
+            total_bytes += sent_bytes
             if rc:
                 print(f"cpr: rsync failed for {source} (exit {rc})", file=sys.stderr)
                 status = rc
         finally:
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    elapsed = max(0.001, time.monotonic() - start_time)
+    avg_speed = format_bytes(total_bytes / elapsed) + "/s"
+    summary = (
+        f"cpr summary: {total_selected} item(s) queued | "
+        f"{format_bytes(total_bytes)} sent | "
+        f"{format_duration(elapsed)} (avg {avg_speed})"
+    )
+    print(summary)
 
     if status:
         print("cpr: finished with errors. Fix the reported issue(s), then retry.", file=sys.stderr)
